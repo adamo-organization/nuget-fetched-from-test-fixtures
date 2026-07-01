@@ -1,0 +1,78 @@
+name: Verify Installed-line format
+
+# Fails the moment `dotnet restore --verbosity normal` stops emitting the
+# `Installed <name> <version> from <url> to <path>` line shape that
+# lim's NuGetRestoreOutputParser depends on (LIM-40673).
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    # Nightly: catch drift from new dotnet SDK releases even if nothing landed.
+    - cron: '0 6 * * *'
+  workflow_dispatch:
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        fixture: [public-registry, project-reference, multi-target]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: |
+            6.0.x
+            8.0.x
+
+      - name: Cold restore of ${{ matrix.fixture }}
+        working-directory: ${{ matrix.fixture }}
+        run: |
+          set -euo pipefail
+          rm -rf ./_pkgs
+          find . -type d \( -name obj -o -name bin \) -prune -exec rm -rf {} +
+          dotnet restore --packages ./_pkgs --verbosity normal 2>&1 | tee restore.out
+
+      - name: Installed-line regex still matches (lim parser format contract)
+        working-directory: ${{ matrix.fixture }}
+        run: |
+          set -euo pipefail
+          # Same regex as
+          # src/Lim.FeaturesExtractor.Dependencies/Analyzers/ManifestAnalyzers/NuGet/NuGetRestoreOutputParser.cs
+          # in apiiro/lim. If this stops matching, the parser silently
+          # classifies every NuGet dep in production as `Unknown`.
+          if ! grep -qE 'Installed[[:space:]]+[^[:space:]]+[[:space:]]+[^[:space:]]+[[:space:]]+from[[:space:]]+[^[:space:]]+[[:space:]]+to[[:space:]]+' restore.out; then
+            echo "::error::No 'Installed <name> <version> from <url> to <path>' line matched. dotnet CLI output format may have changed."
+            echo '--- restore.out (last 120 lines) ---'
+            tail -120 restore.out
+            exit 1
+          fi
+          matched=$(grep -cE 'Installed[[:space:]]+[^[:space:]]+[[:space:]]+[^[:space:]]+[[:space:]]+from[[:space:]]+[^[:space:]]+[[:space:]]+to[[:space:]]+' restore.out)
+          echo "matched $matched Installed line(s)"
+
+      - name: Newtonsoft.Json 13.0.3 line points at api.nuget.org
+        working-directory: ${{ matrix.fixture }}
+        run: |
+          set -euo pipefail
+          if ! grep -qE 'Installed[[:space:]]+Newtonsoft\.Json[[:space:]]+13\.0\.3[[:space:]]+from[[:space:]]+https://api\.nuget\.org/v3/index\.json[[:space:]]+to[[:space:]]+' restore.out; then
+            echo "::error::Expected 'Installed Newtonsoft.Json 13.0.3 from https://api.nuget.org/v3/index.json to <path>'."
+            grep -E 'Installed[[:space:]]+Newtonsoft\.Json' restore.out || true
+            exit 1
+          fi
+
+      - name: Warm --packages emits no new Installed lines (documents the retry-loop gap)
+        working-directory: ${{ matrix.fixture }}
+        run: |
+          set -euo pipefail
+          find . -type d \( -name obj -o -name bin \) -prune -exec rm -rf {} +
+          # _pkgs is NOT wiped — mirrors what lim's retry loop sees on attempts 2..N.
+          dotnet restore --packages ./_pkgs --verbosity normal 2>&1 | tee restore-warm.out
+          if grep -qE 'Installed[[:space:]]+[^[:space:]]+[[:space:]]+[^[:space:]]+[[:space:]]+from[[:space:]]+[^[:space:]]+[[:space:]]+to[[:space:]]+' restore-warm.out; then
+            echo "::warning::Warm-cache restore emitted Installed lines. dotnet behavior may have changed; review whether the retry-loop accumulator in lim is still necessary."
+          else
+            echo 'confirmed: warm-cache restore emits no Installed lines'
+          fi

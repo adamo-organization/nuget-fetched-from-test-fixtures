@@ -1,0 +1,4 @@
+_pkgs/
+bin/
+obj/
+*.received.*
